@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ape Room</title>
+<style>
+  body { margin:0; background:#05070a; overflow:hidden; font-family:sans-serif; }
+  #ui { position:fixed; left:0; right:0; bottom:24px; text-align:center; color:#eee; }
+  button { font-size:22px; padding:14px 30px; border-radius:10px; border:0; }
+</style>
+</head>
+<body>
+<div id="ui"><p id="msg">Loading…</p><button id="enter" hidden>Enter VR</button></div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+// Units are metres, Y is up. Tuning values are uncalibrated.
+const HAND_R = 0.07, SKIN = 0.005, RELEASE = 0.02, STRETCH = 1.0;
+const BODY_R = 0.25, BODY_DROP = 0.3, HEAD_R = 0.15;
+const GRAVITY = 9.8, MAX_SPEED = 7, JUMP = 1.15, MIN_JUMP = 0.6;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05070a);
+scene.fog = new THREE.Fog(0x05070a, 4, 24);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 60);
+camera.position.set(0, 1.6, 0);
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+
+scene.add(new THREE.HemisphereLight(0x8899bb, 0x221a14, 1.2));
+const lamp = new THREE.PointLight(0xff3020, 30, 14);
+lamp.position.set(0, 3.5, -6);
+scene.add(lamp);
+
+// World: every box is both drawn and solid. [x, y, z, width, height, depth, color]
+const boxes = [];
+function addBox(x, y, z, w, h, d, color) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d),
+                              new THREE.MeshLambertMaterial({ color }));
+  mesh.position.set(x, y, z);
+  scene.add(mesh);
+  const half = new THREE.Vector3(w / 2, h / 2, d / 2);
+  boxes.push(new THREE.Box3(mesh.position.clone().sub(half), mesh.position.clone().add(half)));
+}
+addBox(0, -0.5, 0, 20, 1, 20, 0x30343a);
+for (const s of [-1, 1]) {
+  addBox(s * 10.25, 2, 0, 0.5, 4, 21, 0x4a4038);
+  addBox(0, 2, s * 10.25, 21, 4, 0.5, 0x4a4038);
+}
+addBox(-3, 0.4, -3, 1.5, 0.8, 1.5, 0x6b5436);
+addBox(-4.5, 0.8, -4.5, 1.5, 1.6, 1.5, 0x6b5436);
+addBox(-6.5, 1.2, -6, 2, 2.4, 2, 0x6b5436);
+addBox(3, 1.5, -4, 0.6, 3, 0.6, 0x55606a);
+addBox(5, 1.5, -2, 0.6, 3, 0.6, 0x55606a);
+addBox(4, 0.5, 4, 3, 1, 1, 0x6b2f2a);
+
+const grid = new THREE.GridHelper(20, 20, 0x667788, 0x445566);
+grid.position.y = 0.002;
+scene.add(grid);
+
+function makeHand(index) {
+  const grip = renderer.xr.getControllerGrip(index);
+  rig.add(grip);
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(HAND_R, 16, 12),
+                              new THREE.MeshLambertMaterial({ color: 0x8a5a38 }));
+  mesh.visible = false;
+  scene.add(mesh);
+  return { grip, mesh, pos: new THREE.Vector3(), normal: new THREE.Vector3(),
+           planted: false, ready: false };
+}
+const hands = [makeHand(0), makeHand(1)];
+
+// First hit of a sphere moving from a to b. Returns { t, normal } or null.
+function sweep(a, b, radius) {
+  let best = null;
+  const d = [b.x - a.x, b.y - a.y, b.z - a.z];
+  const o = [a.x, a.y, a.z];
+  for (const box of boxes) {
+    const lo = [box.min.x - radius, box.min.y - radius, box.min.z - radius];
+    const hi = [box.max.x + radius, box.max.y + radius, box.max.z + radius];
+    let enter = -Infinity, exit = Infinity, axis = -1;
+    for (let i = 0; i < 3; i++) {
+      if (Math.abs(d[i]) < 1e-9) {
+        if (o[i] <= lo[i] || o[i] >= hi[i]) { enter = Infinity; break; }
+        continue;
+      }
+      let t0 = (lo[i] - o[i]) / d[i], t1 = (hi[i] - o[i]) / d[i];
+      if (t0 > t1) [t0, t1] = [t1, t0];
+      if (t0 > enter) { enter = t0; axis = i; }
+      exit = Math.min(exit, t1);
+    }
+    if (axis < 0 || enter > exit || enter < 0 || enter > 1) continue;
+    if (!best || enter < best.t) {
+      const normal = new THREE.Vector3();
+      normal.setComponent(axis, d[axis] > 0 ? -1 : 1);
+      best = { t: enter, normal };
+    }
+  }
+  return best;
+}
+
+// Pushes a sphere out of the world and records the surfaces it touched.
+function pushOut(center, radius, normals) {
+  const closest = new THREE.Vector3();
+  for (const box of boxes) {
+    box.clampPoint(center, closest);
+    const n = center.clone().sub(closest);
+    const dist = n.length();
+    if (dist >= radius) continue;
+    let depth = radius - dist;
+    if (dist > 1e-6) {
+      n.divideScalar(dist);
+    } else {
+      let best = Infinity, axis = 0, sign = 1;
+      for (let i = 0; i < 3; i++) {
+        const toMin = center.getComponent(i) - box.min.getComponent(i);
+        const toMax = box.max.getComponent(i) - center.getComponent(i);
+        if (toMin < best) { best = toMin; axis = i; sign = -1; }
+        if (toMax < best) { best = toMax; axis = i; sign = 1; }
+      }
+      n.set(0, 0, 0).setComponent(axis, sign);
+      depth = best + radius;
+    }
+    center.addScaledVector(n, depth);
+    normals.push(n);
+  }
+}
+
+// Moves the rig in small steps so the head and body cannot pass through walls.
+function moveRig(delta) {
+  const normals = [];
+  const steps = Math.min(20, Math.max(1, Math.ceil(delta.length() / 0.08)));
+  const step = delta.clone().divideScalar(steps);
+  for (let i = 0; i < steps; i++) {
+    rig.position.add(step);
+    for (const [drop, radius] of [[BODY_DROP, BODY_R], [0, HEAD_R]]) {
+      const center = rig.position.clone().add(camera.position);
+      center.y -= drop;
+      const before = center.clone();
+      pushOut(center, radius, normals);
+      rig.position.add(center.sub(before));
+    }
+  }
+  return normals;
+}
+
+// Updates one hand and returns the body movement it asks for, or null.
+function solveHand(hand) {
+  if (!hand.grip.visible) {
+    hand.planted = hand.ready = hand.mesh.visible = false;
+    return null;
+  }
+  const body = rig.position.clone().add(camera.position);
+  body.y -= BODY_DROP;
+  const target = rig.position.clone().add(hand.grip.position);
+
+  if (hand.planted) {
+    const offset = target.clone().sub(hand.pos);
+    if (offset.dot(hand.normal) <= RELEASE && offset.length() <= STRETCH) return offset.negate();
+    hand.planted = false;
+  }
+  // New or far-away hands restart from the body so they cannot skip through walls.
+  if (!hand.ready || hand.pos.distanceTo(target) > STRETCH) hand.pos.copy(body);
+  hand.ready = hand.mesh.visible = true;
+
+  const hit = sweep(hand.pos, target, HAND_R);
+  if (!hit) { hand.pos.copy(target); return null; }
+  const length = hand.pos.distanceTo(target);
+  hand.pos.lerp(target, Math.max(0, hit.t - SKIN / length));
+  hand.normal.copy(hit.normal);
+  hand.planted = true;
+  return hand.pos.clone().sub(target);
+}
+
+const velocity = new THREE.Vector3();
+const history = [];
+let wasPlanted = false, last = 0;
+
+function simulate(dt) {
+  const pulls = hands.map(solveHand).filter(p => p);
+  if (pulls.length) {
+    const pull = pulls.reduce((sum, p) => sum.add(p), new THREE.Vector3())
+                      .divideScalar(pulls.length)
+                      .clampLength(0, MAX_SPEED * dt);
+    const start = rig.position.clone();
+    moveRig(pull);
+    velocity.copy(rig.position).sub(start).divideScalar(dt);
+    history.push(velocity.clone());
+    if (history.length > 8) history.shift();
+  } else {
+    if (wasPlanted && history.length) {
+      const avg = history.reduce((sum, v) => sum.add(v), new THREE.Vector3())
+                         .divideScalar(history.length);
+      velocity.copy(avg);
+      if (avg.length() >= MIN_JUMP) velocity.multiplyScalar(JUMP).clampLength(0, MAX_SPEED);
+      history.length = 0;
+    }
+    velocity.y -= GRAVITY * dt;
+    velocity.clampLength(0, MAX_SPEED);
+    for (const n of moveRig(velocity.clone().multiplyScalar(dt))) {
+      const into = velocity.dot(n);
+      if (into < 0) velocity.addScaledVector(n, -into);
+    }
+  }
+  wasPlanted = pulls.length > 0;
+  for (const hand of hands) hand.mesh.position.copy(hand.pos);
+}
+
+function reset() {
+  rig.position.set(0, 0, 0);
+  velocity.set(0, 0, 0);
+  history.length = 0;
+  wasPlanted = false;
+  for (const h of hands) h.planted = h.ready = h.mesh.visible = false;
+}
+
+renderer.setAnimationLoop(time => {
+  const dt = Math.min((time - last) / 1000, 1 / 30);
+  last = time;
+  if (renderer.xr.isPresenting && dt > 0) simulate(dt);
+  renderer.render(scene, camera);
+});
+
+const button = document.getElementById('enter');
+const msg = document.getElementById('msg');
+const ui = document.getElementById('ui');
+
+button.onclick = async () => {
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr',
+                          { requiredFeatures: ['local-floor'] });
+    session.addEventListener('end', () => {
+      ui.hidden = false;
+      reset();
+      camera.position.set(0, 1.6, 0);
+      camera.quaternion.identity();
+    });
+    reset();
+    await renderer.xr.setSession(session);
+    ui.hidden = true;
+  } catch (e) {
+    msg.textContent = 'Could not start VR: ' + e.message;
+  }
+};
+
+const supported = navigator.xr && await navigator.xr.isSessionSupported('immersive-vr').catch(() => false);
+msg.textContent = supported ? 'Push off the floor and walls with your hands.'
+                            : 'Open this page in the Meta Quest browser.';
+button.hidden = !supported;
+
+addEventListener('resize', () => {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
