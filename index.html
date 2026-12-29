@@ -66,17 +66,94 @@ const grid = new THREE.GridHelper(20, 20, 0x667788, 0x445566);
 grid.position.y = 0.002;
 scene.add(grid);
 
+// Right hand in grip space: fingers -Y, thumb -Z, palm faces -X. The left hand is mirrored.
+function buildHand() {
+  const hand = new THREE.Group();
+  const skin = new THREE.MeshLambertMaterial({ color: 0xc98f6b });
+  const nail = new THREE.MeshLambertMaterial({ color: 0xe8b9a5 });
+  const down = new THREE.Vector3(0, 1, 0);
+  function bone(from, to, radius, material = skin) {
+    const a = new THREE.Vector3(...from), dir = new THREE.Vector3(...to).sub(a);
+    const m = new THREE.Mesh(new THREE.CapsuleGeometry(radius, dir.length(), 4, 8), material);
+    m.position.copy(a).addScaledVector(dir, 0.5);
+    m.quaternion.setFromUnitVectors(down, dir.normalize());
+    hand.add(m);
+  }
+  [[-0.027, 0.066], [-0.009, 0.074], [0.009, 0.068], [0.027, 0.052]].forEach(([z, len]) => {
+    bone([0, 0.035, z * 0.6], [0, -0.028, z], 0.013);            // palm and knuckle
+    const mid = [-0.006, -0.028 - len * 0.55, z * 1.08];
+    const tip = [-0.022, -0.028 - len, z * 1.12];
+    bone([0, -0.028, z], mid, 0.0095);
+    bone(mid, tip, 0.0085);
+    bone([tip[0] + 0.007, tip[1] + 0.01, tip[2]], [tip[0] + 0.006, tip[1], tip[2]], 0.004, nail);
+  });
+  bone([-0.004, 0.028, -0.022], [-0.018, -0.008, -0.052], 0.015); // thumb
+  bone([-0.018, -0.008, -0.052], [-0.03, -0.04, -0.06], 0.011);
+  bone([0, 0.04, 0], [0.004, 0.09, 0], 0.028);                    // wrist
+  return hand;
+}
+
+const armMaterial = new THREE.MeshLambertMaterial({ color: 0xc98f6b });
+const UP = new THREE.Vector3(0, 1, 0);
+function limb(topRadius, bottomRadius) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(topRadius, bottomRadius, 1, 12), armMaterial);
+  m.visible = false;
+  scene.add(m);
+  return m;
+}
+function stretch(mesh, a, b) {
+  const dir = b.clone().sub(a), length = dir.length();
+  mesh.position.copy(a).addScaledVector(dir, 0.5);
+  mesh.scale.set(1, Math.max(length, 0.001), 1);
+  if (length > 1e-4) mesh.quaternion.setFromUnitVectors(UP, dir.divideScalar(length));
+}
+
+// Estimates the shoulder from the headset and bends the elbow down and outward.
+function updateArm(hand) {
+  const show = hand.mesh.visible;
+  hand.upper.visible = hand.fore.visible = hand.elbow.visible = show;
+  if (!show) return;
+  const side = hand.mesh.scale.x;
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion).setY(0).normalize();
+  const back = new THREE.Vector3().crossVectors(right, UP);
+  const shoulder = rig.position.clone().add(camera.position)
+                      .addScaledVector(right, side * 0.18).addScaledVector(back, 0.06);
+  shoulder.y -= 0.22;
+  const wrist = new THREE.Vector3(0.004 * side, 0.085, 0)
+                  .applyQuaternion(hand.mesh.quaternion).add(hand.mesh.position);
+
+  const UPPER = 0.3, FORE = 0.28;
+  const axis = wrist.clone().sub(shoulder);
+  const reach = THREE.MathUtils.clamp(axis.length(), 0.05, UPPER + FORE);
+  axis.normalize();
+  const along = (UPPER * UPPER - FORE * FORE + reach * reach) / (2 * reach);
+  const bend = Math.sqrt(Math.max(0, UPPER * UPPER - along * along));
+  const pole = right.clone().multiplyScalar(side * 0.6).addScaledVector(back, 0.5);
+  pole.y -= 0.8;
+  pole.addScaledVector(axis, -pole.dot(axis)).normalize();
+  const elbow = shoulder.clone().addScaledVector(axis, along).addScaledVector(pole, bend);
+
+  stretch(hand.upper, shoulder, elbow);
+  stretch(hand.fore, elbow, wrist);
+  hand.elbow.position.copy(elbow);
+}
+
 function makeHand(index) {
   const grip = renderer.xr.getControllerGrip(index);
   rig.add(grip);
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(HAND_R, 16, 12),
-                              new THREE.MeshLambertMaterial({ color: 0x8a5a38 }));
+  const mesh = buildHand();
+  grip.addEventListener('connected', e => {
+    mesh.scale.x = e.data.handedness === 'left' ? -1 : 1;
+  });
   mesh.visible = false;
   scene.add(mesh);
   return { grip, mesh, pos: new THREE.Vector3(), normal: new THREE.Vector3(),
-           planted: false, ready: false, deepest: 0, lastY: 0 };
+           planted: false, ready: false,
+           upper: limb(0.038, 0.048), fore: limb(0.028, 0.038),
+           elbow: new THREE.Mesh(new THREE.SphereGeometry(0.038, 12, 8), armMaterial), deepest: 0, lastY: 0 };
 }
 const hands = [makeHand(0), makeHand(1)];
+for (const h of hands) { h.elbow.visible = false; scene.add(h.elbow); }
 
 // First hit of a sphere moving from a to b. Returns { t, normal } or null.
 function sweep(a, b, radius) {
@@ -221,7 +298,11 @@ function simulate(dt) {
     }
   }
   wasPlanted = pulls.length > 0;
-  for (const hand of hands) hand.mesh.position.copy(hand.pos);
+  for (const hand of hands) {
+    hand.mesh.position.copy(hand.pos);
+    hand.mesh.quaternion.copy(hand.grip.quaternion);
+    updateArm(hand);
+  }
 }
 
 function reset() {
@@ -229,7 +310,7 @@ function reset() {
   velocity.set(0, 0, 0);
   history.length = 0;
   wasPlanted = false;
-  for (const h of hands) h.planted = h.ready = h.mesh.visible = false;
+  for (const h of hands) h.planted = h.ready = h.mesh.visible = h.upper.visible = h.fore.visible = h.elbow.visible = false;
 }
 
 renderer.setAnimationLoop(time => {
