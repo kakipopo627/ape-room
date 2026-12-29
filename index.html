@@ -164,7 +164,9 @@ function solveHand(hand) {
 
   if (hand.planted) {
     const offset = target.clone().sub(hand.pos);
-    if (offset.dot(hand.normal) <= RELEASE && offset.length() <= STRETCH) return offset.negate();
+    // Floors let go on a slight lift so walking is free; walls keep the firmer grip for climbing.
+    const release = hand.normal.y > 0.7 ? 0.002 : RELEASE;
+    if (offset.dot(hand.normal) <= release && offset.length() <= STRETCH) return offset.negate();
     hand.planted = false;
   }
   // New or far-away hands restart from the body so they cannot skip through walls.
