@@ -74,7 +74,7 @@ function makeHand(index) {
   mesh.visible = false;
   scene.add(mesh);
   return { grip, mesh, pos: new THREE.Vector3(), normal: new THREE.Vector3(),
-           planted: false, ready: false };
+           planted: false, ready: false, deepest: 0, lastY: 0 };
 }
 const hands = [makeHand(0), makeHand(1)];
 
@@ -164,9 +164,15 @@ function solveHand(hand) {
 
   if (hand.planted) {
     const offset = target.clone().sub(hand.pos);
-    // Floors let go on a slight lift so walking is free; walls keep the firmer grip for climbing.
-    const release = hand.normal.y > 0.7 ? 0.002 : RELEASE;
-    if (offset.dot(hand.normal) <= release && offset.length() <= STRETCH) return offset.negate();
+    // Measured in play-space coordinates, so body movement cannot hide a slow lift.
+    const depth = hand.grip.position.dot(hand.normal);
+    hand.deepest = Math.min(hand.deepest, depth);
+    // Floors release on any upward motion (about 5 cm/s, above tracking noise); walls keep their grip.
+    const floor = hand.normal.y > 0.7;
+    const lifting = floor ? hand.grip.position.y - hand.lastY > 0.0007
+                          : depth - hand.deepest > 2 * RELEASE;
+    hand.lastY = hand.grip.position.y;
+    if (!lifting && offset.length() <= STRETCH) return offset.negate();
     hand.planted = false;
   }
   // New or far-away hands restart from the body so they cannot skip through walls.
@@ -178,6 +184,8 @@ function solveHand(hand) {
   const length = hand.pos.distanceTo(target);
   hand.pos.lerp(target, Math.max(0, hit.t - SKIN / length));
   hand.normal.copy(hit.normal);
+  hand.deepest = hand.grip.position.dot(hit.normal);
+  hand.lastY = hand.grip.position.y;
   hand.planted = true;
   return hand.pos.clone().sub(target);
 }
